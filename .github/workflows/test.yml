@@ -12,7 +12,10 @@ jobs:
           TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          curl -s -o /dev/null -w "Telegram replied: %{http_code}\n" \
-            -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
-            -d chat_id="${CHAT}" \
-            -d text="✅ Scanner test: Telegram alerts are working"
+          T=$(printf '%s' "$TOKEN" | tr -d '[:space:]"')
+          C=$(printf '%s' "$CHAT" | tr -d '[:space:]"')
+          echo "Token length: ${#T} | Chat ID length: ${#C}"
+          curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
+            --data-urlencode "chat_id=${C}" \
+            --data-urlencode "text=✅ Scanner test: Telegram alerts are working" \
+            | grep -o '"ok":[a-z]*\|"description":"[^"]*"'
