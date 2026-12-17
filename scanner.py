@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
 Head & Shoulders scanner + USDT.D level alerts -> Telegram.
+
+Scans the most-traded USDT coins on Binance (1h, 4h, 1d) and messages you when a
+Head & Shoulders is forming (or when the neckline just broke).
+
+Run locally for a test:   python scanner.py --dry
+Real run:                 python scanner.py        (needs TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)
 """
 import json
 import os
@@ -19,14 +25,22 @@ DETECT_REGULAR = True            # normal Head & Shoulders (bearish)
 DETECT_INVERSE = True            # Inverse Head & Shoulders (bullish). Set False to disable
 ALERT_ON_BREAKOUT = True         # also alert when price breaks the neckline
 
-# How "swingy" a high/low must be to count. Bigger = fewer, bigger patterns.
-PIVOT_STRENGTH = {"1h": 4, "4h": 4, "1d": 3}
+# --- Pattern rules (tuned from real Head & Shoulders examples) ---
+# A "swing" = a move of at least this % in the opposite direction.
+# Bigger = only big, clear swings count (small wiggles are ignored).
+ZIGZAG_DEV = {"1h": 0.03, "4h": 0.03, "1d": 0.045}
 
-# Pattern strictness (bigger numbers = more lenient, smaller = stricter)
-MIN_HEAD_PCT = 2.0         # head must be at least this % higher than both shoulders
-MIN_PATTERN_PCT = 3.0      # whole pattern (head to neckline) must be at least this % tall
-SHOULDER_TOLERANCE = 0.40  # how different the two shoulders may be (fraction of pattern height)
-NECKLINE_TOLERANCE = 0.40  # how tilted the neckline may be (fraction of pattern height)
+# Whole pattern (head down to neckline) must be at least this % of price.
+MIN_PATTERN_PCT = {"1h": 7.0, "4h": 7.0, "1d": 9.0}
+
+HEAD_MIN_FRAC = 0.20       # head must stand out above the higher shoulder by this share of pattern height
+SHOULDER_TOLERANCE = 0.40  # how different the two shoulders may be (share of pattern height)
+NECKLINE_TOLERANCE = 0.40  # how tilted the neckline may be (share of pattern height)
+SHOULDER_MIN_FRAC = 0.35   # both shoulders must rise at least this share of pattern height above the neckline
+MIN_SPAN_BARS = 24         # left shoulder to right shoulder must span at least this many candles
+MAX_SPAN_BARS = 150        # ...and at most this many
+RS_PULLBACK_FRAC = 0.15    # price must have dropped this share of pattern height from the right shoulder top
+MAX_ABOVE_NECK_FRAC = 0.70 # and still be within this share of pattern height above the neckline
 
 # USDT dominance alerts. Example: USDTD_LEVELS = [5.8, 6.2, 6.5]
 USDTD_LEVELS = []
@@ -103,53 +117,94 @@ def save_state(s):
 
 
 # ------------------------ pattern detection ------------------------
-def pivot_highs(vals, k):
-    """Indexes of swing highs: higher than k bars on the left and right."""
-    out = []
-    for i in range(k, len(vals) - k):
-        v = vals[i]
-        if v > max(vals[i - k:i]) and v >= max(vals[i + 1:i + k + 1]):
-            out.append(i)
-    return out
-
-
-def detect(highs, lows, closes, k):
+def zigzag(highs, lows, dev):
     """
-    Looks for a Head & Shoulders TOP in the given series.
-    (For the inverse pattern, the caller passes in flipped series.)
+    Finds the main swing highs/lows, ignoring wiggles smaller than `dev` (e.g. 0.035 = 3.5%).
+    Returns a list of (index, price, 'H' or 'L'). The last point is still developing.
+    """
+    n = len(highs)
+    piv = []
+    up_i = dn_i = 0
+    direction = 0
+    ext_i = 0
+    start = n
+    for i in range(1, n):
+        if highs[i] > highs[up_i]:
+            up_i = i
+        if lows[i] < lows[dn_i]:
+            dn_i = i
+        if highs[up_i] - lows[dn_i] >= dev * abs(lows[dn_i]):
+            if up_i > dn_i:
+                piv.append((dn_i, lows[dn_i], "L"))
+                direction, ext_i = 1, up_i
+            else:
+                piv.append((up_i, highs[up_i], "H"))
+                direction, ext_i = -1, dn_i
+            start = i + 1
+            break
+    if direction == 0:
+        return []
+    for i in range(start, n):
+        if direction == 1:
+            if highs[i] > highs[ext_i]:
+                ext_i = i
+            elif highs[ext_i] - lows[i] >= dev * abs(highs[ext_i]):
+                piv.append((ext_i, highs[ext_i], "H"))
+                direction, ext_i = -1, i
+        else:
+            if lows[i] < lows[ext_i]:
+                ext_i = i
+            elif highs[i] - lows[ext_i] >= dev * abs(lows[ext_i]):
+                piv.append((ext_i, lows[ext_i], "L"))
+                direction, ext_i = 1, i
+    if direction == 1:
+        piv.append((ext_i, highs[ext_i], "H"))
+    else:
+        piv.append((ext_i, lows[ext_i], "L"))
+    return piv
+
+
+def detect(highs, lows, closes, tf):
+    """
+    Looks for a Head & Shoulders TOP (for the inverse pattern the caller passes flipped series).
     Returns None or a dict describing the pattern.
     """
     n = len(closes)
-    peaks = pivot_highs(highs, k)
-    if len(peaks) < 3:
+    piv = zigzag(highs, lows, ZIGZAG_DEV[tf])
+    if len(piv) < 5:
         return None
-    ls_i, h_i, rs_i = peaks[-3:]
-    LS, H, RS = highs[ls_i], highs[h_i], highs[rs_i]
+    r = len(piv) - 1 if piv[-1][2] == "H" else len(piv) - 2
+    if r < 4:
+        return None
+    (ls_i, LS, _), (t1_i, T1, _), (h_i, H, _), (t2_i, T2, _), (rs_i, RS, _) = piv[r - 4:r + 1]
 
     if not (H > LS and H > RS):
         return None
-    if (H - max(LS, RS)) / abs(H) * 100 < MIN_HEAD_PCT:
-        return None
 
-    t1_i = min(range(ls_i, h_i + 1), key=lambda i: lows[i])
-    t2_i = min(range(h_i, rs_i + 1), key=lambda i: lows[i])
-    T1, T2 = lows[t1_i], lows[t2_i]
     neck_avg = (T1 + T2) / 2
     height = H - neck_avg
-
-    if height / abs(H) * 100 < MIN_PATTERN_PCT:
+    if height <= 0 or height / abs(H) * 100 < MIN_PATTERN_PCT[tf]:
+        return None
+    if H - max(LS, RS) < HEAD_MIN_FRAC * height:
         return None
     if abs(LS - RS) > SHOULDER_TOLERANCE * height:
         return None
     if abs(T1 - T2) > NECKLINE_TOLERANCE * height:
         return None
-    if min(LS, RS) - neck_avg < 0.25 * height:
+    if min(LS, RS) - neck_avg < SHOULDER_MIN_FRAC * height:
         return None
 
     d1, d2 = h_i - ls_i, rs_i - h_i
     if d2 == 0 or not (0.4 <= d1 / d2 <= 2.5):
         return None
+    span = rs_i - ls_i
+    if span < MIN_SPAN_BARS or span > MAX_SPAN_BARS:
+        return None
     if n - 1 - rs_i > d2:  # right shoulder too old
+        return None
+
+    after = highs[rs_i + 1:]
+    if after and max(after) >= H:  # head exceeded again -> pattern invalid
         return None
 
     slope = (T2 - T1) / (t2_i - t1_i)
@@ -157,16 +212,18 @@ def detect(highs, lows, closes, k):
     def neckline(i):
         return T2 + slope * (i - t2_i)
 
-    if max(highs[rs_i + 1:]) >= H:  # head exceeded again -> pattern invalid
-        return None
-
     broke = None
     for i in range(rs_i + 1, n):
         if closes[i] < neckline(i):
             broke = i
             break
 
+    neck_now = neckline(n - 1)
     if broke is None:
+        if RS - closes[-1] < RS_PULLBACK_FRAC * height:  # right shoulder not clearly in yet
+            return None
+        if closes[-1] - neck_now > MAX_ABOVE_NECK_FRAC * height:
+            return None
         status = "forming"
     elif n - 1 - broke <= 2:
         status = "breakout"
@@ -176,7 +233,8 @@ def detect(highs, lows, closes, k):
     return {
         "status": status,
         "head": H, "ls": LS, "rs": RS,
-        "neck_now": neckline(n - 1),
+        "neck_now": neck_now,
+        "target": neck_now - height,
         "head_idx": h_i,
     }
 
@@ -207,7 +265,6 @@ def analyse(symbol, tf, state):
     h = [float(x[2]) for x in kl]
     l = [float(x[3]) for x in kl]
     c = [float(x[4]) for x in kl]
-    k = PIVOT_STRENGTH[tf]
 
     jobs = []
     if DETECT_REGULAR:
@@ -216,7 +273,7 @@ def analyse(symbol, tf, state):
         jobs.append(("inverse", -1, ([-x for x in l], [-x for x in h], [-x for x in c])))
 
     for kind, sign, (hh, ll, cc) in jobs:
-        res = detect(hh, ll, cc, k)
+        res = detect(hh, ll, cc, tf)
         if not res:
             continue
         if res["status"] == "breakout" and not ALERT_ON_BREAKOUT:
@@ -229,6 +286,7 @@ def analyse(symbol, tf, state):
 
         head = sign * res["head"]
         neck = sign * res["neck_now"]
+        target = sign * res["target"]
         price = c[-1]
         dist = abs(price - neck) / neck * 100
 
@@ -251,7 +309,8 @@ def analyse(symbol, tf, state):
         link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{symbol}&interval={TV_INTERVAL[tf]}"
         msg = (
             f"{line1}\n{symbol} · {tf}\n"
-            f"Head {fmt(head)} | Neckline ~{fmt(neck)}\n{line3}\n{link}"
+            f"Head {fmt(head)} | Neckline ~{fmt(neck)}\n{line3}\n"
+            f"Measured-move target ~{fmt(target)}\n{link}"
         )
         send(msg)
 
