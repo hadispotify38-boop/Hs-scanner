@@ -14,7 +14,13 @@ jobs:
         run: |
           T=$(printf '%s' "$TOKEN" | tr -d '[:space:]"')
           C=$(printf '%s' "$CHAT" | tr -d '[:space:]"')
-          echo "Token length: ${#T} | Chat ID length: ${#C}"
+          ID="${T%%:*}"
+          SECRET="${T#*:}"
+          echo "Colons in token: $(printf '%s' "$T" | tr -cd ':' | wc -c)"
+          echo "Bot ID: $ID | secret part length: ${#SECRET}"
+          echo "getMe says:"
+          curl -s "https://api.telegram.org/bot${T}/getMe" | grep -o '"ok":[a-z]*\|"username":"[^"]*"\|"description":"[^"]*"'
+          echo "sendMessage says:"
           curl -s -X POST "https://api.telegram.org/bot${T}/sendMessage" \
             --data-urlencode "chat_id=${C}" \
             --data-urlencode "text=✅ Scanner test: Telegram alerts are working" \
