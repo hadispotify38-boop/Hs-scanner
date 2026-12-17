@@ -64,17 +64,19 @@ def send(text):
     if DRY:
         print("\n--- TELEGRAM (dry run) ---\n" + text)
         return
-    token = os.environ.get("TELEGRAM_TOKEN")
-    chat = os.environ.get("TELEGRAM_CHAT_ID")
+    token = "".join((os.environ.get("TELEGRAM_TOKEN") or "").split()).strip('"')
+    chat = "".join((os.environ.get("TELEGRAM_CHAT_ID") or "").split()).strip('"')
     if not token or not chat:
         print("Missing TELEGRAM_TOKEN / TELEGRAM_CHAT_ID")
         return
     try:
-        requests.post(
+        r = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             data={"chat_id": chat, "text": text, "disable_web_page_preview": "true"},
             timeout=20,
         )
+        if r.status_code != 200:
+            print("Telegram error:", r.status_code, r.text[:200])
     except Exception as e:
         print("Telegram error:", e)
 
